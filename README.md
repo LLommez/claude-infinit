@@ -168,7 +168,7 @@ Para apagar os logins também, clone o repositório e rode `./uninstall.sh --pur
 ```bash
 git clone https://github.com/LLommez/claude-infinit.git
 cd claude-infinit
-./tests/testa-seletor.sh   # 42 testes, numa pasta falsa: não toca nos seus perfis
+./tests/testa-seletor.sh   # 46 testes, numa pasta falsa: não toca nos seus perfis
 ./build.sh                 # monta dist/Claude Infinit.app e o .zip
 ./install.sh               # instala a partir do clone
 ```

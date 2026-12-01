@@ -41,9 +41,10 @@ ESCOLHIDO=""        # slot escolhido no seletor
 QUER_NOVA=0         # 1 quando a escolha foi "Nova instancia"
 PS_SNAP=""
 DETECTA_LOGIN=0     # 1 quando sabemos reconhecer um perfil logado
+TENHO_TRAVA=0       # 1 somente enquanto ESTE processo e' o dono da trava
 
 alerta() {
-  rmdir "$LOCK" 2>/dev/null || true
+  liberar_trava
   # em DRY_RUN (testes) nao abre interface nenhuma: so' escreve no stderr
   [ -z "$DRY_RUN" ] && { /usr/bin/osascript -e "display alert \"Claude Infinit\" message \"$1\"" >/dev/null 2>&1 || true; }
   echo "claude-infinit: $1" >&2
@@ -211,20 +212,54 @@ seletor() {
 # Trava global. Sem ela, varios cliques simultaneos fazem a varredura antes
 # de qualquer um reservar, e todos escolhem o mesmo slot. O mkdir e' atomico:
 # exatamente um processo consegue criar a pasta.
-liberar_trava() { rmdir "$LOCK" 2>/dev/null || true; }
+#
+# Duas regras que parecem detalhe e sao a diferenca entre funcionar e
+# corromper um login:
+#
+# 1) So' o dono solta a trava. A 1.1.0 soltava em dois lugares -- no alerta e
+#    no trap de saida --, entao um clique recusado apagava a trava DE OUTRO
+#    processo: dois processos escolhiam slot ao mesmo tempo e abriam a mesma
+#    pasta. Dava uma vez a cada ~15 rodadas de 20 cliques.
+# 2) Trava orfa se reconhece pelo dono morto, nao pela idade. Roubar pela
+#    idade tira a trava de quem ainda esta' no meio do trabalho, o que
+#    reabre o mesmo buraco.
+liberar_trava() {
+  [ "$TENHO_TRAVA" = 1 ] || return 0
+  TENHO_TRAVA=0
+  rm -f "$LOCK/dono" 2>/dev/null || true
+  rmdir "$LOCK" 2>/dev/null || true
+}
+
+# O dono da trava ainda esta' vivo? Sem arquivo de dono legivel, responde
+# "nao" -- e quem pergunta exige tambem uma trava velha antes de roubar,
+# para nao atropelar um dono que acabou de criar a pasta e ainda nao
+# escreveu o pid.
+dono_vivo() {
+  local dono
+  IFS= read -r dono < "$LOCK/dono" 2>/dev/null || return 1
+  case "$dono" in ''|*[!0-9]*) return 1;; esac
+  kill -0 "$dono" 2>/dev/null
+}
+
 pegar_trava() {
-  local tentativas=0 idade
+  local tentativas=0 idade roubos=0
   while ! mkdir "$LOCK" 2>/dev/null; do
     idade=$(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || date +%s) ))
-    if [ "$idade" -gt 15 ]; then   # trava orfa de um processo que morreu no meio
+    # dono morto, ou dono preso ha' 10s: na pratica a trava esta' abandonada
+    if { ! dono_vivo && [ "$idade" -gt 2 ]; } || [ "$tentativas" -gt 200 ]; then
+      [ "$roubos" -lt 3 ] || return 1   # nao consigo tirar: segue sem a trava
+      roubos=$((roubos + 1)); tentativas=0
+      rm -f "$LOCK/dono" 2>/dev/null || true
       rmdir "$LOCK" 2>/dev/null || true
       continue
     fi
     tentativas=$((tentativas + 1))
-    [ "$tentativas" -gt 200 ] && break   # 10s esperando: segue sem a trava
     /bin/sleep 0.05
   done
+  TENHO_TRAVA=1
+  printf '%s\n' "$$" > "$LOCK/dono" 2>/dev/null || true
   trap liberar_trava EXIT INT TERM
+  return 0
 }
 
 # Menor slot livre, reaproveitando perfis que existem e estao fechados.

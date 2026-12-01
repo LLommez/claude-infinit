@@ -229,27 +229,81 @@ unset CLAUDE_INFINIT_PICKER
 
 echo
 echo "== 20 cliques simultaneos COM o seletor respondendo @@PRIMEIRO@@ =="
-# o caso perigoso: todos querem a mesma instancia. Um abre, os outros avisam.
+# O caso perigoso: todos querem a MESMA instancia. Um abre, os outros avisam.
+#
+# Repetido em rodadas porque a corrida nao aparece toda vez: o bug que a
+# 1.1.1 corrigiu (trava solta por quem nao era dono) dava uma vez a cada ~15
+# rodadas nesta maquina, e na primeira tentativa no CI.
+#
+# Nao se afirma nada sobre QUANTOS foram recusados: isso depende da
+# velocidade da maquina. Quem chega depois da reserva ja' nao tem escolha a
+# fazer, nao ve o seletor, e cria uma instancia nova -- comportamento certo,
+# e numa maquina lenta a maioria cai nesse caso. O que vale e' o invariante:
+# a mesma pasta nunca e' aberta duas vezes.
+export CLAUDE_INFINIT_FAKE_CHOICE="@@PRIMEIRO@@"
+RODADAS=5
+dup_total=0; um_errado=0; perdidos=0
+for r in $(seq 1 "$RODADAS"); do
+  nova_base
+  instancia 1 "$d_antes" logada Trabalho
+  pids=""
+  for i in $(seq 1 20); do ( roda_sem_limpar > "$BASE/p.$i" ) & pids="$pids $!"; done
+  for p in $pids; do wait "$p"; done
+  abertos="$(cat "$BASE"/p.* | sed -n 's/^abriria a instancia \([0-9]*\).*/\1/p')"
+  total_abertos="$(printf '%s\n' "$abertos" | grep -c . || true)"
+  distintos="$(printf '%s\n' "$abertos" | grep . | sort -n | uniq | wc -l | tr -d ' ')"
+  recusou="$(cat "$BASE"/p.* | grep -c 'acabou de ser aberta' || true)"
+  [ "$total_abertos" = "$distintos" ] || {
+    dup_total=$((dup_total + 1))
+    printf '        rodada %s duplicou: %s\n' "$r" \
+      "$(printf '%s\n' "$abertos" | sort -n | uniq -d | tr '\n' ' ')"
+  }
+  [ "$(printf '%s\n' "$abertos" | grep -c '^1$' || true)" = 1 ] || um_errado=$((um_errado + 1))
+  [ "$(( total_abertos + recusou ))" = 20 ] || perdidos=$((perdidos + 1))
+done
+checa "nenhuma pasta aberta duas vezes em $RODADAS x 20 cliques" "0" "$dup_total"
+checa "a instancia 1 foi aberta uma vez por rodada" "0" "$um_errado"
+checa "todos os 20 cliques terminaram, em toda rodada" "0" "$perdidos"
+unset CLAUDE_INFINIT_FAKE_CHOICE
+
+echo
+echo "== a trava pertence a quem a pegou =="
+# O bug da 1.1.0: 'alerta' soltava a trava sem olhar se este processo era o
+# dono. Um clique recusado apagava a trava de outro processo, e dois
+# processos escolhiam slot ao mesmo tempo -- a unica forma de abrir a mesma
+# pasta duas vezes. A pasta .lock vazia aqui imita a janela real entre o
+# mkdir da trava e a escrita do pid do dono.
 nova_base
 instancia 1 "$d_antes" logada Trabalho
-export CLAUDE_INFINIT_FAKE_CHOICE="@@PRIMEIRO@@"
-pids=""
-for i in $(seq 1 20); do ( roda_sem_limpar > "$BASE/p.$i" ) & pids="$pids $!"; done
-for p in $pids; do wait "$p"; done
-abertos="$(cat "$BASE"/p.* | sed -n 's/^abriria a instancia \([0-9]*\).*/\1/p')"
-total_abertos="$(printf '%s\n' "$abertos" | grep -c . || true)"
-distintos="$(printf '%s\n' "$abertos" | grep . | sort -n | uniq | wc -l | tr -d ' ')"
-recusou="$(cat "$BASE"/p.* | grep -c 'acabou de ser aberta' || true)"
-# o que nao pode acontecer de jeito nenhum: duas aberturas da mesma pasta
-checa "nenhuma pasta foi aberta duas vezes" "$total_abertos" "$distintos"
-checa "a instancia 1 foi aberta uma vez so'" "1" \
-  "$(printf '%s\n' "$abertos" | grep -c '^1$' || true)"
-# cada clique termina ou abrindo algo, ou sendo recusado
-checa "os 20 cliques terminaram" "20" "$(( total_abertos + recusou ))"
-# a maioria esmagadora foi recusada: um abriu a 1, os que chegaram depois da
-# reserva nao tinham o que escolher e criaram uma nova (comportamento da 1.0)
-checa "quase todos foram recusados" "sim" "$([ "$recusou" -ge 17 ] && echo sim || echo "nao ($recusou)")"
-unset CLAUDE_INFINIT_FAKE_CHOICE
+mkdir -p "$BASE/.lock"
+saida="$(CLAUDE_INFINIT_SLOT=abc roda)"
+checa "clique que falha antes da trava avisa" "sim" "$(sim_nao 'precisa ser um numero' "$saida")"
+checa "...e nao encosta na trava de outro processo" "sim" \
+  "$([ -d "$BASE/.lock" ] && echo sim || echo nao)"
+rmdir "$BASE/.lock" 2>/dev/null || true
+
+echo
+echo "== um clique recusado nao deixa a trava para tras =="
+# Aqui o processo E' o dono: pegou a trava, viu a instancia ocupada, desistiu.
+# Tem que devolver a trava, senao o proximo clique espera por nada.
+nova_base
+instancia 1 "$d_antes" logada Trabalho
+reserva 1
+saida="$(CLAUDE_INFINIT_SLOT=1 roda_sem_limpar)"
+checa "recusa a instancia ocupada" "sim" "$(sim_nao 'acabou de ser aberta' "$saida")"
+checa "...e devolve a trava ao sair" "nao" \
+  "$([ -d "$BASE/.lock" ] && echo sim || echo nao)"
+
+echo
+echo "== trava de dono morto e' recuperada =="
+# Dono que morreu no meio nao pode travar o app para sempre. Reconhecido
+# pelo pid morto, nao pela idade: roubar pela idade atropela dono vivo.
+nova_base
+( : ) & morto=$!; wait "$morto" 2>/dev/null || true   # pid garantidamente morto
+mkdir -p "$BASE/.lock"
+printf '%s\n' "$morto" > "$BASE/.lock/dono"
+touch -t 202001010000 "$BASE/.lock"
+checa "clique passa por cima da trava orfa" "1" "$(CLAUDE_INFINIT_PICKER=never slot)"
 
 echo
 echo "-------------------------------"
