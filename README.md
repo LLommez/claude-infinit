@@ -6,13 +6,13 @@
 
 **Quantos Claude Desktop você quiser, no mesmo Mac, cada um com seu próprio login.**
 
-Baixe, clique. Cada clique abre mais um.
+Baixe, clique, escolha qual abrir.
 
 </div>
 
 ---
 
-> *English: macOS launcher that opens unlimited independent Claude Desktop instances, each with its own login, sessions and settings. One click per instance. Install with the one-liner below.*
+> *English: macOS launcher that opens unlimited independent Claude Desktop instances, each with its own login, sessions and settings. Click the icon and pick which one to open. Install with the one-liner below.*
 
 ## O problema
 
@@ -23,18 +23,49 @@ saindo de uma pra entrar na outra.
 
 O Claude Infinit é um ícone preto e branco que fica do lado do seu Claude laranja de sempre.
 
+No começo, cada clique abre mais um:
+
 ```
 1º clique  →  Claude 1   (faça login na conta A)
 2º clique  →  Claude 2   (faça login na conta B)
 3º clique  →  Claude 3   (conta C, ou um cliente, ou sei lá)
-                         ...e assim por diante
-
-fechou o Claude 1?
-4º clique  →  Claude 1   de volta, login intacto
 ```
+
+Depois que você já tem instâncias, o clique **pergunta qual você quer**:
+
+```
+   Qual Claude você quer abrir?   (já abertas: 2)
+
+     1 - Trabalho
+     3 - Pessoal
+     Nova instancia (4)
+     Renomear uma instancia...
+
+                      Cancelar    Abrir
+```
+
+A primeira da lista já vem selecionada — é a conta que você usou mais
+recentemente —, então **Enter reabre o Claude de onde você parou**. As que já
+estão abertas não aparecem: abrir a mesma pasta duas vezes corromperia o login.
 
 Cada instância é uma janela separada, com login, conversas, MCPs e configurações
 independentes. Elas não se enxergam.
+
+### Dar nome às suas instâncias
+
+No seletor, escolha **Renomear uma instancia...** e dê o nome que quiser —
+`Trabalho`, `Pessoal`, o nome de um cliente. Sem nome, a lista mostra uma pista
+do que é cada uma (`2 - usada ontem`, `4 - sem login ainda`). Deixar o nome em
+branco volta ao padrão.
+
+O nome fica num arquivo `.claude-infinit-name` dentro da pasta da instância, e
+você pode editá-lo na mão se preferir.
+
+### Quando ele não pergunta
+
+Se não há escolha a fazer, não há pergunta: no primeiro uso, e quando todas as
+suas instâncias já estão abertas, o clique abre a próxima livre direto — como
+na versão 1.0. Para nunca ver o seletor, use `CLAUDE_INFINIT_PICKER=never`.
 
 ## Instalar
 
@@ -79,7 +110,8 @@ Três linhas de verdade:
 
 1. O Claude Desktop é um app Electron, e Electron aceita `--user-data-dir`.
 2. Apontar para uma pasta diferente = um perfil totalmente separado.
-3. O launcher descobre qual perfil não está rodando e abre aquele.
+3. O launcher descobre quais perfis não estão rodando, te deixa escolher, e
+   abre aquele.
 
 ```bash
 open -n -a /Applications/Claude.app --args --user-data-dir=<pasta da instância>
@@ -124,6 +156,8 @@ Para apagar os logins também, clone o repositório e rode `./uninstall.sh --pur
 
 | Variável | O que faz | Padrão |
 |---|---|---|
+| `CLAUDE_INFINIT_PICKER` | `auto` pergunta quando há escolha; `always` pergunta sempre; `never` nunca | `auto` |
+| `CLAUDE_INFINIT_SLOT` | Abre essa instância direto, sem perguntar nada | — |
 | `CLAUDE_INFINIT_MAX` | Teto de instâncias simultâneas | `64` |
 | `CLAUDE_INFINIT_HOME` | Onde ficam os perfis | `~/Library/Application Support/Claude Infinit/instances` |
 | `CLAUDE_INFINIT_APP` | Caminho do Claude Desktop | `/Applications/Claude.app` |
@@ -134,8 +168,16 @@ Para apagar os logins também, clone o repositório e rode `./uninstall.sh --pur
 ```bash
 git clone https://github.com/LLommez/claude-infinit.git
 cd claude-infinit
-./build.sh          # monta dist/Claude Infinit.app e o .zip
-./install.sh        # instala a partir do clone
+./tests/testa-seletor.sh   # 42 testes, numa pasta falsa: não toca nos seus perfis
+./build.sh                 # monta dist/Claude Infinit.app e o .zip
+./install.sh               # instala a partir do clone
+```
+
+Um atalho para abrir sempre a mesma conta, sem passar pelo seletor (útil para
+um app ou alias dedicado):
+
+```bash
+CLAUDE_INFINIT_SLOT=2 "$HOME/Applications/Claude Infinit.app/Contents/MacOS/claude-infinit"
 ```
 
 Regenerar o ícone a partir do Claude instalado (precisa de `pip install Pillow`):

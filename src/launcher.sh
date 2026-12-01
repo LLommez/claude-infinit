@@ -1,47 +1,67 @@
 #!/bin/bash
-# Claude Infinit - abre o proximo Claude livre.
+# Claude Infinit - abre o Claude que voce escolher.
 #
 # Cada instancia e' uma pasta propria de dados, logo tem login, sessoes e
-# configuracoes independentes. Clicar no app abre a primeira instancia que
-# NAO estiver rodando; se todas estiverem, cria mais uma.
+# configuracoes independentes. Clicar no app pergunta qual instancia abrir
+# quando ha escolha a fazer; quando nao ha (primeiro uso, ou todas as
+# instancias ja abertas), abre a proxima livre direto.
 #
 # Nunca abre duas vezes a mesma pasta de dados: o Claude Desktop nao tem
 # trava de instancia unica, e dois processos no mesmo perfil corrompem o login.
 #
 # Variaveis de ambiente (opcionais):
-#   CLAUDE_INFINIT_APP   caminho do Claude.app  (padrao: /Applications/Claude.app)
-#   CLAUDE_INFINIT_HOME  pasta das instancias
-#   CLAUDE_INFINIT_MAX   teto de instancias     (padrao: 64)
+#   CLAUDE_INFINIT_APP     caminho do Claude.app (padrao: /Applications/Claude.app)
+#   CLAUDE_INFINIT_HOME    pasta das instancias
+#   CLAUDE_INFINIT_MAX     teto de instancias    (padrao: 64)
+#   CLAUDE_INFINIT_PICKER  auto | always | never (padrao: auto)
+#   CLAUDE_INFINIT_SLOT    abre essa instancia e nao pergunta nada
+#
+# Para testes:
+#   CLAUDE_INFINIT_DRY_RUN=1            imprime o slot em vez de abrir
+#   CLAUDE_INFINIT_FAKE_CHOICE="a|b"    responde o seletor sem interface
 
 set -uo pipefail
 
 CLAUDE_APP="${CLAUDE_INFINIT_APP:-/Applications/Claude.app}"
 BASE="${CLAUDE_INFINIT_HOME:-$HOME/Library/Application Support/Claude Infinit/instances}"
 MAX="${CLAUDE_INFINIT_MAX:-64}"
-RESERVA=30   # segundos que uma instancia recem-aberta fica reservada
+PICKER="${CLAUDE_INFINIT_PICKER:-auto}"
+SLOT_FIXO="${CLAUDE_INFINIT_SLOT:-}"
+DRY_RUN="${CLAUDE_INFINIT_DRY_RUN:-}"
+FAKE="${CLAUDE_INFINIT_FAKE_CHOICE:-}"
+FAKE_ATIVO="${CLAUDE_INFINIT_FAKE_CHOICE+sim}"
+
+RESERVA=30          # segundos que uma instancia recem-aberta fica reservada
+LOCK="$BASE/.lock"
+
+RENOMEAR="Renomear uma instancia..."
+NOVA=""             # rotulo do item "nova instancia", montado no main
+RESPOSTA=""         # ultima resposta do seletor
+ESCOLHIDO=""        # slot escolhido no seletor
+QUER_NOVA=0         # 1 quando a escolha foi "Nova instancia"
+PS_SNAP=""
+DETECTA_LOGIN=0     # 1 quando sabemos reconhecer um perfil logado
 
 alerta() {
-  rmdir "${LOCK:-/nao-existe}" 2>/dev/null || true
-  /usr/bin/osascript -e "display alert \"Claude Infinit\" message \"$1\"" >/dev/null 2>&1 || true
+  rmdir "$LOCK" 2>/dev/null || true
+  # em DRY_RUN (testes) nao abre interface nenhuma: so' escreve no stderr
+  [ -z "$DRY_RUN" ] && { /usr/bin/osascript -e "display alert \"Claude Infinit\" message \"$1\"" >/dev/null 2>&1 || true; }
   echo "claude-infinit: $1" >&2
   exit 1
 }
 
-if [ ! -d "$CLAUDE_APP" ]; then
-  alerta "Nao encontrei o Claude Desktop em $CLAUDE_APP.
+# texto -> string de AppleScript (escapa a barra invertida antes das aspas)
+escapa() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
-Instale em claude.ai/download e clique aqui de novo."
-fi
-
-# 1) Ja existe um processo do Claude com esse --user-data-dir?
-#    Os dois greps encadeados nunca casam consigo mesmos: o primeiro so' tem
-#    o caminho do app nos proprios argumentos, o segundo so' tem o
-#    --user-data-dir. O -ww impede o ps de cortar a linha.
-tem_processo() {
-  ps -Awwo args= \
-    | grep -F "$CLAUDE_APP/Contents/MacOS/" \
-    | grep -qF -- "--user-data-dir=$1"
+# 1) Retrato dos processos do Claude. Tirado uma vez para nao rodar um ps por
+#    instancia, e tirado DE NOVO depois do seletor: entre a pergunta e a
+#    resposta o mundo pode ter mudado.
+#    O grep nunca casa consigo mesmo por causa do --user-data-dir: a linha do
+#    proprio grep so' tem o caminho do app. O -ww impede o ps de cortar.
+atualiza_ps() {
+  PS_SNAP="$(ps -Awwo args= | grep -F "$CLAUDE_APP/Contents/MacOS/" || true)"
 }
+tem_processo() { printf '%s\n' "$PS_SNAP" | grep -qF -- "--user-data-dir=$1"; }
 
 # 2) Foi reservada ha pouco? Um Claude leva alguns segundos para aparecer no
 #    ps, entao sem isto dois cliques seguidos cairiam na mesma pasta.
@@ -54,52 +74,257 @@ reservada_agora() {
 
 ocupada() { reservada_agora "$1" || tem_processo "$1"; }
 
+# --- o que sabemos sobre cada instancia ------------------------------------
+
+usada()       { [ -f "$BASE/$1/config.json" ]; }
+ultimo_uso()  { stat -f %m "$BASE/$1/config.json" 2>/dev/null || echo 0; }
+
+# Marcas que o Claude Desktop grava no perfil depois do login. Sao chaves
+# internas dele, podem mudar de versao: servem so' para um rotulo, e se
+# nenhuma instancia tiver nenhuma delas (DETECTA_LOGIN=0) o rotulo e' omitido.
+tem_login() {
+  grep -q -e 'lastKnownAccountUuid' -e 'oauth:tokenCache' "$BASE/$1/config.json" 2>/dev/null
+}
+
+nome_de() {
+  local arq="$BASE/$1/.claude-infinit-name" nome=""
+  [ -f "$arq" ] || return 0
+  IFS= read -r nome < "$arq" 2>/dev/null || true
+  printf '%s' "$nome"
+}
+
+quando() {
+  local t="$1"
+  [ "$t" -gt 0 ] 2>/dev/null || { printf 'nunca aberta'; return; }
+  local dia; dia="$(date -r "$t" +%F 2>/dev/null)"
+  if [ "$dia" = "$(date +%F)" ]; then          printf 'usada hoje'
+  elif [ "$dia" = "$(date -v-1d +%F)" ]; then  printf 'usada ontem'
+  else printf 'usada em %s' "$(date -r "$t" +%d/%m)"; fi
+}
+
+# "3 - Trabalho" / "2 - sem login ainda" / "1 - usada hoje"
+# O rotulo SEMPRE comeca com o numero do slot: e' assim que a escolha volta.
+rotulo() {
+  local n="$1" nome desc
+  nome="$(nome_de "$n")"
+  if [ -n "$nome" ]; then printf '%s - %s' "$n" "$nome"; return; fi
+  if [ "$DETECTA_LOGIN" = 1 ] && ! tem_login "$n"; then desc='sem login ainda'
+  else desc="$(quando "$(ultimo_uso "$n")")"; fi
+  printf '%s - %s' "$n" "$desc"
+}
+
+# --- interface -------------------------------------------------------------
+
+# pergunta <prompt> <rotulos separados por \n>  ->  RESPOSTA ("" = cancelou)
+# Deixa a resposta numa global de proposito: assim nao roda em subshell e o
+# CLAUDE_INFINIT_FAKE_CHOICE consegue andar a fila nos testes.
+pergunta() {
+  local prompt="$1" rotulos="$2" lista="" primeiro="" primeiro_cru="" item r
+
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    item="\"$(escapa "$r")\""
+    [ -n "$primeiro" ] || { primeiro="$item"; primeiro_cru="$r"; }
+    [ -n "$lista" ] && lista="$lista, "
+    lista="$lista$item"
+  done <<< "$rotulos"
+  [ -n "$lista" ] || { RESPOSTA=""; return 0; }
+
+  if [ -n "$FAKE_ATIVO" ]; then
+    RESPOSTA="${FAKE%%|*}"
+    case "$FAKE" in *'|'*) FAKE="${FAKE#*|}";; *) FAKE="";; esac
+    [ "$RESPOSTA" = '@@PRIMEIRO@@' ] && RESPOSTA="$primeiro_cru"
+    return 0
+  fi
+
+  RESPOSTA="$(printf 'set escolha to choose from list {%s} with title "Claude Infinit" with prompt "%s" default items {%s} OK button name "Abrir" cancel button name "Cancelar"\nif escolha is false then return ""\nreturn item 1 of escolha\n' \
+    "$lista" "$(escapa "$prompt")" "$primeiro" | /usr/bin/osascript - 2>/dev/null)" || RESPOSTA=""
+}
+
+# Pede um nome e grava em .claude-infinit-name. Nome vazio volta ao padrao.
+renomear() {
+  local rotulos="" n slot atual novo arq
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    rotulos="$rotulos$(rotulo "$n")
+"
+  done <<< "$EXISTENTES"
+
+  pergunta 'Renomear qual instancia?' "$rotulos"
+  [ -n "$RESPOSTA" ] || return 0
+  slot="${RESPOSTA%% *}"
+  case "$slot" in ''|*[!0-9]*) return 0;; esac
+  atual="$(nome_de "$slot")"
+
+  if [ -n "$FAKE_ATIVO" ]; then
+    novo="${FAKE%%|*}"
+    case "$FAKE" in *'|'*) FAKE="${FAKE#*|}";; *) FAKE="";; esac
+  else
+    novo="$(printf 'set r to display dialog "Como chamar a instancia %s?" with title "Claude Infinit" default answer "%s" buttons {"Cancelar", "Salvar"} default button "Salvar"\nif button returned of r is "Cancelar" then return "@@CANCELOU@@"\nreturn text returned of r\n' \
+      "$slot" "$(escapa "$atual")" | /usr/bin/osascript - 2>/dev/null)" || novo='@@CANCELOU@@'
+  fi
+  [ "$novo" = '@@CANCELOU@@' ] && return 0
+
+  novo="$(printf '%s' "$novo" | tr -d '\n\r\t' | sed -e 's/^ *//' -e 's/ *$//')"
+  arq="$BASE/$slot/.claude-infinit-name"
+  if [ -z "$novo" ]; then
+    [ -f "$arq" ] && rm -f -- "$arq"
+    return 0
+  fi
+  mkdir -p "$BASE/$slot" 2>/dev/null || true
+  printf '%s\n' "${novo:0:60}" > "$arq"
+}
+
+# Monta a lista, pergunta, e repete depois de um renomear.
+# ESCOLHIDO = numero do slot, ou "" para a proxima livre. Retorna 1 se cancelou.
+seletor() {
+  local rotulos prompt n
+  while :; do
+    rotulos=""
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      rotulos="$rotulos$(rotulo "$n")
+"
+    done <<< "$LIVRES"
+    rotulos="$rotulos$NOVA
+"
+    [ -n "$EXISTENTES" ] && rotulos="$rotulos$RENOMEAR
+"
+
+    prompt='Qual Claude voce quer abrir?'
+    [ -n "$ABERTAS" ] && prompt="$prompt   (ja abertas: $ABERTAS)"
+
+    pergunta "$prompt" "$rotulos"
+    case "$RESPOSTA" in
+      '')          return 1 ;;
+      "$RENOMEAR") renomear; continue ;;
+      "$NOVA")     ESCOLHIDO=''; QUER_NOVA=1; return 0 ;;
+      *)           ESCOLHIDO="${RESPOSTA%% *}"
+                   case "$ESCOLHIDO" in ''|*[!0-9]*) return 1;; esac
+                   return 0 ;;
+    esac
+  done
+}
+
+# --- trava -----------------------------------------------------------------
+
+# Trava global. Sem ela, varios cliques simultaneos fazem a varredura antes
+# de qualquer um reservar, e todos escolhem o mesmo slot. O mkdir e' atomico:
+# exatamente um processo consegue criar a pasta.
+liberar_trava() { rmdir "$LOCK" 2>/dev/null || true; }
+pegar_trava() {
+  local tentativas=0 idade
+  while ! mkdir "$LOCK" 2>/dev/null; do
+    idade=$(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || date +%s) ))
+    if [ "$idade" -gt 15 ]; then   # trava orfa de um processo que morreu no meio
+      rmdir "$LOCK" 2>/dev/null || true
+      continue
+    fi
+    tentativas=$((tentativas + 1))
+    [ "$tentativas" -gt 200 ] && break   # 10s esperando: segue sem a trava
+    /bin/sleep 0.05
+  done
+  trap liberar_trava EXIT INT TERM
+}
+
+# Menor slot livre, reaproveitando perfis que existem e estao fechados.
+# E' o caminho de quem nao usa o seletor: 4o clique devolve o Claude 1.
+proxima_livre() {
+  local n=1
+  while [ "$n" -le "$MAX" ]; do
+    ocupada "$BASE/$n" || { printf '%s' "$n"; return 0; }
+    n=$((n + 1))
+  done
+  return 1
+}
+
+# Menor slot que nunca foi usado: "Nova instancia" tem que ser uma conta nova,
+# e nao o perfil fechado de uma conta que voce ja' tem.
+proxima_nova() {
+  local n=1
+  while [ "$n" -le "$MAX" ]; do
+    if ! usada "$n" && ! ocupada "$BASE/$n"; then printf '%s' "$n"; return 0; fi
+    n=$((n + 1))
+  done
+  return 1
+}
+
+# --- main ------------------------------------------------------------------
+
+if [ ! -d "$CLAUDE_APP" ]; then
+  alerta "Nao encontrei o Claude Desktop em $CLAUDE_APP.
+
+Instale em claude.ai/download e clique aqui de novo."
+fi
+
 mkdir -p "$BASE" 2>/dev/null || alerta "Nao consegui criar a pasta de dados em:
 $BASE"
 
-# 3) Trava global. Sem ela, varios cliques simultaneos fazem a varredura
-#    antes de qualquer um reservar, e todos escolhem o mesmo slot. O mkdir
-#    e' atomico: exatamente um processo consegue criar a pasta.
-LOCK="$BASE/.lock"
-liberar_trava() { rmdir "$LOCK" 2>/dev/null || true; }
+atualiza_ps
 
-tentativas=0
-while ! mkdir "$LOCK" 2>/dev/null; do
-  # trava orfa de um processo que morreu no meio
-  idade_lock=$(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || date +%s) ))
-  if [ "$idade_lock" -gt 15 ]; then
-    rmdir "$LOCK" 2>/dev/null || true
-    continue
+# Levanta o estado de cada instancia que existe no disco.
+EXISTENTES=""; LIVRES=""; ABERTAS=""
+while IFS= read -r n; do
+  [ -n "$n" ] || continue
+  EXISTENTES="$EXISTENTES$n
+"
+  usada "$n" && tem_login "$n" && DETECTA_LOGIN=1
+  if ocupada "$BASE/$n"; then
+    ABERTAS="${ABERTAS:+$ABERTAS, }$n"
+  elif usada "$n"; then
+    LIVRES="$LIVRES$(tem_login "$n" && echo 1 || echo 0) $(ultimo_uso "$n") $n
+"
   fi
-  tentativas=$((tentativas + 1))
-  if [ "$tentativas" -gt 200 ]; then
-    break   # 10s esperando: segue sem a trava em vez de travar o clique
+done <<< "$(ls -1 "$BASE" 2>/dev/null | grep -E '^[0-9]+$' | sort -n)"
+
+# Ordem da lista: primeiro as que tem login, e dentro disso da mais recente
+# para a mais antiga. A primeira fica pre-selecionada, entao dar Enter reabre
+# a conta que voce estava usando -- e nunca cai numa tela de login por acaso.
+# (Se a deteccao de login nao funcionar, todas empatam e vale so' a recencia.)
+LIVRES="$(printf '%s' "$LIVRES" | sort -k1,1nr -k2,2nr | awk 'NF{print $3}')"
+
+if [ -n "$SLOT_FIXO" ]; then
+  case "$SLOT_FIXO" in ''|*[!0-9]*) alerta "CLAUDE_INFINIT_SLOT precisa ser um numero.";; esac
+  ESCOLHIDO="$SLOT_FIXO"
+elif [ "$PICKER" = always ] || { [ "$PICKER" != never ] && [ -n "$LIVRES" ]; }; then
+  NOVA="Nova instancia ($(proxima_nova || echo "$MAX"))"
+  seletor || exit 0        # cancelou: nao abre nada
+fi
+
+pegar_trava
+atualiza_ps                # o retrato de antes do seletor ja' envelheceu
+
+if [ -n "$ESCOLHIDO" ]; then
+  if ocupada "$BASE/$ESCOLHIDO"; then
+    alerta "A instancia $ESCOLHIDO acabou de ser aberta.
+
+Procure a janela dela, ou escolha outra."
   fi
-  /bin/sleep 0.05
-done
-trap liberar_trava EXIT INT TERM
+  n="$ESCOLHIDO"
+elif [ "$QUER_NOVA" = 1 ]; then
+  n="$(proxima_nova)" || alerta "Voce chegou ao teto de $MAX instancias.
 
-n=1
-while [ "$n" -le "$MAX" ]; do
-  dir="$BASE/$n"
-  ocupada "$dir" || break
-  n=$((n + 1))
-done
-
-if [ "$n" -gt "$MAX" ]; then
-  alerta "Voce ja tem $MAX instancias abertas ao mesmo tempo.
+Aumente o teto com a variavel CLAUDE_INFINIT_MAX."
+else
+  n="$(proxima_livre)" || alerta "Voce ja tem $MAX instancias abertas ao mesmo tempo.
 
 Feche alguma, ou aumente o teto com a variavel CLAUDE_INFINIT_MAX."
 fi
 
+dir="$BASE/$n"
 mkdir -p "$dir" 2>/dev/null || alerta "Nao consegui criar a instancia $n em:
 $dir"
 
 # reserva o slot ANTES de soltar a trava
 : > "$dir/.claude-infinit-claim"
 
-# exec substitui o processo, entao o trap EXIT nao roda: libera na mao
 liberar_trava
 trap - EXIT INT TERM
 
+if [ -n "$DRY_RUN" ]; then
+  echo "abriria a instancia $n em: $dir"
+  exit 0
+fi
+
+# exec substitui o processo, entao o trap EXIT nao roda: a trava ja' foi solta
 exec /usr/bin/open -n -a "$CLAUDE_APP" --args --user-data-dir="$dir"

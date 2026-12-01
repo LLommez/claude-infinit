@@ -16,7 +16,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Verificar sintaxe dos scripts
-        run: bash -n src/launcher.sh && bash -n install.sh && bash -n uninstall.sh
+        run: bash -n src/launcher.sh && bash -n install.sh && bash -n uninstall.sh && bash -n tests/testa-seletor.sh
+
+      - name: Rodar os testes
+        run: ./tests/testa-seletor.sh
 
       - name: Montar o app e o zip
         run: |
